@@ -4,6 +4,8 @@
 
 use crate::prelude::*;
 
+use base64::Engine as _;
+
 use rand::distr::SampleString as _;
 use sha2::Digest as _;
 use tokio::io::AsyncReadExt as _;
@@ -747,12 +749,34 @@ struct SyncResPasswordHistory {
     password: Option<String>,
 }
 
+// the user id is the `sub` claim of the access token
+fn token_user_id(access_token: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Claims {
+        sub: String,
+    }
+
+    let payload = access_token.split('.').nth(1)?;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    serde_json::from_slice::<Claims>(&payload)
+        .ok()
+        .map(|claims| claims.sub)
+}
+
 #[derive(serde::Serialize, Debug)]
 struct CiphersPostReq {
     #[serde(rename = "type")]
     ty: u32, // XXX what are the valid types?
     #[serde(rename = "folderId")]
     folder_id: Option<String>,
+    // required by some servers (e.g. vaultwarden 1.37.4 and 1.37.5)
+    #[serde(
+        rename = "encryptedFor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    encrypted_for: Option<String>,
     name: String,
     notes: Option<String>,
     login: Option<CipherLogin>,
@@ -771,6 +795,12 @@ struct CiphersPutReq {
     folder_id: Option<String>,
     #[serde(rename = "organizationId")]
     organization_id: Option<String>,
+    // required by some servers (e.g. vaultwarden 1.37.4 and 1.37.5)
+    #[serde(
+        rename = "encryptedFor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    encrypted_for: Option<String>,
     name: String,
     notes: Option<String>,
     login: Option<CipherLogin>,
@@ -1205,6 +1235,7 @@ impl Client {
         folder_id: Option<&str>,
     ) -> Result<()> {
         let mut req = CiphersPostReq {
+            encrypted_for: token_user_id(access_token),
             ty: match data {
                 crate::db::EntryData::Login { .. } => 1,
                 crate::db::EntryData::SecureNote => 2,
@@ -1347,6 +1378,7 @@ impl Client {
         history: &[crate::db::HistoryEntry],
     ) -> Result<()> {
         let mut req = CiphersPutReq {
+            encrypted_for: token_user_id(access_token),
             ty: match data {
                 crate::db::EntryData::Login { .. } => 1,
                 crate::db::EntryData::SecureNote => 2,
@@ -1782,4 +1814,17 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
 
     log::warn!("unexpected error received during login: {error_res:?}");
     Error::RequestFailed { status: code }
+}
+
+#[cfg(test)]
+mod token_tests {
+    #[test]
+    fn test_token_user_id() {
+        // payload is {"sub":"abc"}
+        assert_eq!(
+            super::token_user_id("x.eyJzdWIiOiJhYmMifQ.y").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(super::token_user_id("garbage"), None);
+    }
 }
