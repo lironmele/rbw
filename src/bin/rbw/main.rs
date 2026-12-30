@@ -212,14 +212,14 @@ enum Opt {
     },
 
     #[command(
-        about = "Modify an existing password",
-        long_about = "Modify an existing password\n\n\
-            This command will open a text editor with the existing \
-            password and notes of the given entry for editing. \
-            The editor to use is determined  by the value of the \
-            $VISUAL or $EDITOR environment variables. The first line \
-            will be saved as the password and the remainder will be saved \
-            as a note."
+        about = "Modify an existing entry",
+        long_about = "Modify an existing entry\n\n\
+            This command will open a text editor with the contents of the \
+            given entry. The editor to use is determined by the value of \
+            the $VISUAL or $EDITOR environment variables. For logins, the \
+            first line will be saved as the password and the remainder as a \
+            note. Cards and identities are edited as 'field: value' lines, \
+            followed by a blank line and the note."
     )]
     Edit {
         #[command(flatten)]

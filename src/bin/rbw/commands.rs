@@ -1877,9 +1877,116 @@ pub fn edit(
 
             (data, entry.fields, notes, entry.history)
         }
+        DecryptedData::Card {
+            cardholder_name,
+            number,
+            brand,
+            exp_month,
+            exp_year,
+            code,
+        } => {
+            check_editable(&entry)?;
+            let template = filled_template(
+                &[
+                    ("cardholder", cardholder_name.as_deref()),
+                    ("number", number.as_deref()),
+                    ("brand", brand.as_deref()),
+                    ("exp_month", exp_month.as_deref()),
+                    ("exp_year", exp_year.as_deref()),
+                    ("code", code.as_deref()),
+                ],
+                decrypted.notes.as_deref(),
+            );
+            let contents = rbw::edit::edit(&template, HELP_CARD)?;
+            let (card, notes) = parse_card_editor(&contents)?;
+            let data = encrypt_card(&card)?;
+            let notes = notes
+                .map(|notes| crate::actions::encrypt(&notes, None))
+                .transpose()?;
+            (data, entry.fields, notes, entry.history)
+        }
+        DecryptedData::Identity {
+            title,
+            first_name,
+            middle_name,
+            last_name,
+            address1,
+            address2,
+            address3,
+            city,
+            state,
+            postal_code,
+            country,
+            phone,
+            email,
+            ssn,
+            license_number,
+            passport_number,
+            username,
+        } => {
+            check_editable(&entry)?;
+            let birth_date_index = decrypted
+                .fields
+                .iter()
+                .position(|f| f.name.as_deref() == Some("birth_date"));
+            let birth_date = birth_date_index
+                .and_then(|i| decrypted.fields[i].value.as_deref());
+            let current = [
+                title.as_deref(),
+                first_name.as_deref(),
+                middle_name.as_deref(),
+                last_name.as_deref(),
+                birth_date,
+                passport_number.as_deref(),
+                license_number.as_deref(),
+                ssn.as_deref(),
+                phone.as_deref(),
+                email.as_deref(),
+                username.as_deref(),
+                address1.as_deref(),
+                address2.as_deref(),
+                address3.as_deref(),
+                city.as_deref(),
+                state.as_deref(),
+                postal_code.as_deref(),
+                country.as_deref(),
+            ];
+            let pairs: Vec<_> = IDENTITY_KEYS
+                .iter()
+                .copied()
+                .zip(current)
+                .collect();
+            let template =
+                filled_template(&pairs, decrypted.notes.as_deref());
+            let contents = rbw::edit::edit(&template, HELP_IDENTITY)?;
+            let (values, notes) = parse_identity_editor(&contents)?;
+            let data = encrypt_identity(&values)?;
+
+            let mut fields = entry.fields.clone();
+            match (birth_date_index, values.get("birth_date")) {
+                (Some(i), Some(date)) => {
+                    fields[i].value =
+                        Some(crate::actions::encrypt(date, None)?);
+                }
+                (Some(i), None) => {
+                    fields.remove(i);
+                }
+                (None, Some(date)) => fields.push(rbw::db::Field {
+                    ty: Some(rbw::api::FieldType::Text),
+                    name: Some(crate::actions::encrypt("birth_date", None)?),
+                    value: Some(crate::actions::encrypt(date, None)?),
+                    linked_id: None,
+                }),
+                (None, None) => {}
+            }
+            let notes = notes
+                .map(|notes| crate::actions::encrypt(&notes, None))
+                .transpose()?;
+            (data, fields, notes, entry.history)
+        }
         _ => {
             return Err(anyhow::anyhow!(
-                "modifications are only supported for login and note entries"
+                "modifications are not supported for ssh key entries"
             ));
         }
     };
@@ -2898,6 +3005,37 @@ fn encrypt_identity(
     })
 }
 
+// editing rewrites every field with the account key, so refuse entries where
+// that would lose or corrupt data
+fn check_editable(entry: &rbw::db::Entry) -> anyhow::Result<()> {
+    if entry.key.is_some() || entry.org_id.is_some() {
+        return Err(anyhow::anyhow!(
+            "editing cards and identities with an item key or in an \
+             organization is not supported"
+        ));
+    }
+    Ok(())
+}
+
+fn filled_template(
+    values: &[(&str, Option<&str>)],
+    notes: Option<&str>,
+) -> String {
+    let mut template = String::new();
+    for (key, value) in values {
+        template.push_str(key);
+        template.push_str(": ");
+        template.push_str(value.unwrap_or(""));
+        template.push('\n');
+    }
+    if let Some(notes) = notes {
+        template.push('\n');
+        template.push_str(notes);
+        template.push('\n');
+    }
+    template
+}
+
 fn load_db() -> anyhow::Result<rbw::db::Db> {
     let config = rbw::config::Config::load()?;
     config.email.as_ref().map_or_else(
@@ -3064,6 +3202,19 @@ fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn test_filled_template_round_trip() {
+        let template = super::filled_template(
+            &[("first_name", Some("A: B")), ("last_name", None)],
+            Some("line one\n\nline two"),
+        );
+        let (values, notes) =
+            super::parse_identity_editor(&template).unwrap();
+        assert_eq!(values.get("first_name").map(String::as_str), Some("A: B"));
+        assert!(!values.contains_key("last_name"));
+        assert_eq!(notes.as_deref(), Some("line one\n\nline two"));
+    }
+
     #[test]
     fn test_parse_identity_editor() {
         let input = format!(
