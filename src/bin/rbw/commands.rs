@@ -1560,6 +1560,8 @@ pub fn add(
     username: Option<&str>,
     uris: &[(String, Option<rbw::api::UriMatchType>)],
     folder: Option<&str>,
+    card: bool,
+    identity: bool,
 ) -> anyhow::Result<()> {
     unlock()?;
 
@@ -1571,28 +1573,58 @@ pub fn add(
 
     let name = crate::actions::encrypt(name, None)?;
 
-    let username = username
-        .map(|username| crate::actions::encrypt(username, None))
-        .transpose()?;
+    let mut fields = vec![];
+    let (data, notes) = if identity {
+        let contents = rbw::edit::edit(&identity_template(), HELP_IDENTITY)?;
+        let (values, notes) = parse_identity_editor(&contents)?;
+        if let Some(birth_date) = values.get("birth_date") {
+            // bitwarden identities have no birth date of their own
+            fields.push(rbw::db::Field {
+                ty: Some(rbw::api::FieldType::Text),
+                name: Some(crate::actions::encrypt("birth_date", None)?),
+                value: Some(crate::actions::encrypt(birth_date, None)?),
+                linked_id: None,
+            });
+        }
+        (encrypt_identity(&values)?, notes)
+    } else if card {
+        let contents = rbw::edit::edit(CARD_TEMPLATE, HELP_CARD)?;
+        let (card, notes) = parse_card_editor(&contents)?;
+        (encrypt_card(&card)?, notes)
+    } else {
+        let username = username
+            .map(|username| crate::actions::encrypt(username, None))
+            .transpose()?;
 
-    let contents = rbw::edit::edit("", HELP_PW)?;
+        let contents = rbw::edit::edit("", HELP_PW)?;
 
-    let (password, notes) = parse_editor(&contents);
-    let password = password
-        .map(|password| crate::actions::encrypt(&password, None))
-        .transpose()?;
+        let (password, notes) = parse_editor(&contents);
+        let password = password
+            .map(|password| crate::actions::encrypt(&password, None))
+            .transpose()?;
+        let uris: Vec<_> = uris
+            .iter()
+            .map(|uri| {
+                Ok(rbw::db::Uri {
+                    uri: crate::actions::encrypt(&uri.0, None)?,
+                    match_type: uri.1,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+
+        (
+            rbw::db::EntryData::Login {
+                username,
+                password,
+                uris,
+                totp: None,
+            },
+            notes,
+        )
+    };
     let notes = notes
         .map(|notes| crate::actions::encrypt(&notes, None))
         .transpose()?;
-    let uris: Vec<_> = uris
-        .iter()
-        .map(|uri| {
-            Ok(rbw::db::Uri {
-                uri: crate::actions::encrypt(&uri.0, None)?,
-                match_type: uri.1,
-            })
-        })
-        .collect::<anyhow::Result<_>>()?;
 
     let mut folder_id = None;
     if let Some(folder_name) = folder {
@@ -1636,12 +1668,8 @@ pub fn add(
         &access_token,
         refresh_token,
         &name,
-        &rbw::db::EntryData::Login {
-            username,
-            password,
-            uris,
-            totp: None,
-        },
+        &data,
+        &fields,
         notes.as_deref(),
         folder_id.as_deref(),
     )? {
@@ -1737,6 +1765,7 @@ pub fn generate(
                 uris,
                 totp: None,
             },
+            &[],
             None,
             folder_id.as_deref(),
         )? {
@@ -2647,6 +2676,228 @@ fn parse_editor(contents: &str) -> (Option<String>, Option<String>) {
     (password, notes)
 }
 
+const CARD_TEMPLATE: &str = "cardholder: \n\
+    number: \n\
+    brand: \n\
+    exp_month: \n\
+    exp_year: \n\
+    code: \n";
+
+const HELP_CARD: &str = r"
+# Fill in the card details above. Only the number is required.
+# brand is e.g. Visa, Mastercard or Amex. code is the CVV.
+# Anything after the first blank line is saved as a note.
+# Lines with leading # will be ignored.
+";
+
+#[derive(Default)]
+struct CardInput {
+    cardholder_name: Option<String>,
+    number: Option<String>,
+    brand: Option<String>,
+    exp_month: Option<String>,
+    exp_year: Option<String>,
+    code: Option<String>,
+}
+
+// errors must never include the input, since it may contain sensitive details
+fn parse_fields(
+    contents: &str,
+    keys: &[&'static str],
+) -> anyhow::Result<(
+    std::collections::HashMap<&'static str, String>,
+    Option<String>,
+)> {
+    let mut values = std::collections::HashMap::new();
+    let mut lines = contents.lines();
+
+    for (i, line) in lines.by_ref().enumerate() {
+        if line.trim().is_empty() {
+            break;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(anyhow::anyhow!(
+                "line {}: expected 'field: value'",
+                i + 1
+            ));
+        };
+        let Some(&key) = keys.iter().find(|k| **k == key.trim()) else {
+            return Err(anyhow::anyhow!("line {}: unknown field", i + 1));
+        };
+        let value = value.trim();
+        if !value.is_empty() {
+            values.insert(key, value.to_string());
+        }
+    }
+
+    let notes: Vec<_> = lines.filter(|line| !line.starts_with('#')).collect();
+    let notes = notes.join("\n").trim().to_string();
+    let notes = if notes.is_empty() { None } else { Some(notes) };
+
+    Ok((values, notes))
+}
+
+fn parse_card_editor(
+    contents: &str,
+) -> anyhow::Result<(CardInput, Option<String>)> {
+    let (mut values, notes) = parse_fields(
+        contents,
+        &[
+            "cardholder",
+            "number",
+            "brand",
+            "exp_month",
+            "exp_year",
+            "code",
+        ],
+    )?;
+    let mut card = CardInput {
+        cardholder_name: values.remove("cardholder"),
+        number: values.remove("number"),
+        brand: values.remove("brand"),
+        exp_month: values.remove("exp_month"),
+        exp_year: values.remove("exp_year"),
+        code: values.remove("code"),
+    };
+
+    let Some(number) = card.number.as_mut() else {
+        return Err(anyhow::anyhow!("card number is required"));
+    };
+    number.retain(|c| c != ' ' && c != '-');
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return Err(anyhow::anyhow!("card number must contain only digits"));
+    }
+
+    if let Some(month) = card.exp_month.as_mut() {
+        match month.parse::<u8>() {
+            // bitwarden stores the month without a leading zero
+            Ok(m @ 1..=12) => *month = m.to_string(),
+            _ => return Err(anyhow::anyhow!("exp_month must be 1-12")),
+        }
+    }
+
+    if let Some(year) = card.exp_year.as_ref() {
+        if year.len() != 4 || !year.chars().all(|c| c.is_ascii_digit()) {
+            return Err(anyhow::anyhow!("exp_year must be four digits"));
+        }
+    }
+
+    Ok((card, notes))
+}
+
+fn encrypt_card(card: &CardInput) -> anyhow::Result<rbw::db::EntryData> {
+    let encrypt = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(|value| crate::actions::encrypt(value, None))
+            .transpose()
+    };
+    Ok(rbw::db::EntryData::Card {
+        cardholder_name: encrypt(&card.cardholder_name)?,
+        number: encrypt(&card.number)?,
+        brand: encrypt(&card.brand)?,
+        exp_month: encrypt(&card.exp_month)?,
+        exp_year: encrypt(&card.exp_year)?,
+        code: encrypt(&card.code)?,
+    })
+}
+
+const IDENTITY_KEYS: &[&str] = &[
+    "title",
+    "first_name",
+    "middle_name",
+    "last_name",
+    "birth_date",
+    "passport_number",
+    "license_number",
+    "ssn",
+    "phone",
+    "email",
+    "username",
+    "address1",
+    "address2",
+    "address3",
+    "city",
+    "state",
+    "postal_code",
+    "country",
+];
+
+const HELP_IDENTITY: &str = r"
+# Fill in the fields you want to save and leave the rest empty.
+# birth_date is YYYY-MM-DD and is saved as a custom field.
+# Anything after the first blank line is saved as a note.
+# Lines with leading # will be ignored.
+";
+
+fn identity_template() -> String {
+    let mut template = String::new();
+    for key in IDENTITY_KEYS {
+        template.push_str(key);
+        template.push_str(": \n");
+    }
+    template
+}
+
+fn parse_identity_editor(
+    contents: &str,
+) -> anyhow::Result<(
+    std::collections::HashMap<&'static str, String>,
+    Option<String>,
+)> {
+    let (values, notes) = parse_fields(contents, IDENTITY_KEYS)?;
+    if values.is_empty() {
+        return Err(anyhow::anyhow!("no identity fields were filled in"));
+    }
+    if let Some(date) = values.get("birth_date") {
+        let ok = date.len() == 10
+            && date.bytes().enumerate().all(|(i, b)| {
+                if i == 4 || i == 7 {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit()
+                }
+            });
+        if !ok {
+            return Err(anyhow::anyhow!("birth_date must be YYYY-MM-DD"));
+        }
+    }
+    Ok((values, notes))
+}
+
+fn encrypt_identity(
+    values: &std::collections::HashMap<&'static str, String>,
+) -> anyhow::Result<rbw::db::EntryData> {
+    let encrypt = |key: &str| {
+        values
+            .get(key)
+            .map(|value| crate::actions::encrypt(value, None))
+            .transpose()
+    };
+    Ok(rbw::db::EntryData::Identity {
+        title: encrypt("title")?,
+        first_name: encrypt("first_name")?,
+        middle_name: encrypt("middle_name")?,
+        last_name: encrypt("last_name")?,
+        address1: encrypt("address1")?,
+        address2: encrypt("address2")?,
+        address3: encrypt("address3")?,
+        city: encrypt("city")?,
+        state: encrypt("state")?,
+        postal_code: encrypt("postal_code")?,
+        country: encrypt("country")?,
+        phone: encrypt("phone")?,
+        email: encrypt("email")?,
+        ssn: encrypt("ssn")?,
+        license_number: encrypt("license_number")?,
+        passport_number: encrypt("passport_number")?,
+        username: encrypt("username")?,
+    })
+}
+
 fn load_db() -> anyhow::Result<rbw::db::Db> {
     let config = rbw::config::Config::load()?;
     config.email.as_ref().map_or_else(
@@ -2813,6 +3064,64 @@ fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn test_parse_identity_editor() {
+        let input = format!(
+            "{}{}",
+            super::identity_template()
+                .replace("passport_number: ", "passport_number: X123")
+                .replace("birth_date: ", "birth_date: 2000-01-31"),
+            super::HELP_IDENTITY
+        );
+        let (values, notes) = super::parse_identity_editor(&input).unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values["passport_number"], "X123");
+        assert_eq!(notes, None);
+
+        for input in [
+            super::identity_template().as_str(),
+            "birth_date: 31/01/2000",
+            "pasport: X123",
+        ] {
+            assert!(super::parse_identity_editor(input).is_err());
+        }
+    }
+
+    #[test]
+    fn test_parse_card_editor() {
+        let (card, notes) = super::parse_card_editor(
+            "cardholder: Test User\nnumber: 4111 1111-1111 1111\n\
+             brand: Visa\nexp_month: 04\nexp_year: 2030\ncode: 123\n\n\
+             first\n# ignored\nsecond\n",
+        )
+        .unwrap();
+        assert_eq!(card.cardholder_name.as_deref(), Some("Test User"));
+        assert_eq!(card.number.as_deref(), Some("4111111111111111"));
+        assert_eq!(card.exp_month.as_deref(), Some("4"));
+        assert_eq!(card.exp_year.as_deref(), Some("2030"));
+        assert_eq!(card.code.as_deref(), Some("123"));
+        assert_eq!(notes.as_deref(), Some("first\nsecond"));
+    }
+
+    #[test]
+    fn test_parse_card_editor_errors() {
+        let unfilled =
+            format!("{}{}", super::CARD_TEMPLATE, super::HELP_CARD);
+        for input in [
+            unfilled.as_str(),
+            "number: 4111x",
+            "number: 4111\nexp_month: 13",
+            "number: 4111\nexp_year: 30",
+            "numbr: 4111",
+            "4111111111111111",
+        ] {
+            let Err(err) = super::parse_card_editor(input) else {
+                panic!("input should be rejected");
+            };
+            assert!(!err.to_string().contains("4111"));
+        }
+    }
+
     use super::*;
 
     #[test]

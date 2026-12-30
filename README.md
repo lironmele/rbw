@@ -114,6 +114,10 @@ not attempt to log in to the server), `rbw sync` will automatically run `rbw
 login` to log in to the server before downloading the password database (but
 will not unlock the database), and `rbw add` will do both.
 
+`rbw add --card NAME` and `rbw add --identity NAME` open the editor with a
+template for a payment card, or for an identity (passport, driver's license,
+address, phone, birth date).
+
 Logging into the server and unlocking the database will only be done as
 necessary, so running `rbw login` when you are already logged in will do
 nothing, and similarly for `rbw unlock`. If necessary, you can explicitly log

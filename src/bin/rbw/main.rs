@@ -124,7 +124,9 @@ enum Opt {
             the password and notes. The editor to use is determined \
             by the value of the $VISUAL or $EDITOR environment variables.
             The first line will be saved as the password and the \
-            remainder will be saved as a note."
+            remainder will be saved as a note.\n\n\
+            With --card or --identity, the editor opens with a template \
+            for those details instead."
     )]
     Add {
         #[arg(help = "Name of the password entry")]
@@ -139,6 +141,19 @@ enum Opt {
         uri: Vec<String>,
         #[arg(long, help = "Folder for the password entry")]
         folder: Option<String>,
+        #[arg(
+            long,
+            help = "Add a credit or debit card instead of a login",
+            conflicts_with_all = ["user", "uri"]
+        )]
+        card: bool,
+        #[arg(
+            long,
+            help = "Add an identity (passport, driver's license, \
+                address, phone, birth date) instead of a login",
+            conflicts_with_all = ["user", "uri", "card"]
+        )]
+        identity: bool,
     },
 
     #[command(
@@ -385,6 +400,8 @@ fn main() {
             user,
             uri,
             folder,
+            card,
+            identity,
         } => commands::add(
             &name,
             user.as_deref(),
@@ -394,6 +411,8 @@ fn main() {
                 .map(|uri| (uri.clone(), None))
                 .collect::<Vec<_>>(),
             folder.as_deref(),
+            card,
+            identity,
         ),
         Opt::Generate {
             len,
